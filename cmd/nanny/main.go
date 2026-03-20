@@ -19,16 +19,38 @@ import (
 // version is populated by the Makefile LDFLAGS
 var version = "development"
 
+// issuerList supports repeatable -certificate-issuer flags (avoids comma-separated DNs).
+type issuerList []string
+
+func (s *issuerList) String() string {
+	return strings.Join(*s, " | ")
+}
+
+func (s *issuerList) Set(v string) error {
+	v = strings.TrimSpace(v)
+	if v != "" {
+		*s = append(*s, v)
+	}
+	return nil
+}
+
 func main() {
 	const (
 		defaultMaxDisabled = 4 * time.Hour
 		defaultTimeout     = 20 * time.Minute
+		defaultVerbosity   = "notice"
 	)
 
-	configPath := flag.String("config", "", "Path to JSON or YAML config (keys: max_disabled, timeout; Go duration strings like 4h, 20m)")
+	configPath := flag.String("config", "", "Path to JSON or YAML config (keys: max_disabled, timeout, certificate_issuers, certificate_renew_within, certificate_renew_command, puppet_verbosity, manage_service; durations like 4h, 20m)")
 	maxDisabledFlag := flag.Duration("max-disabled", defaultMaxDisabled, "How long puppet can be disabled before warning/override")
 	timeoutFlag := flag.Duration("timeout", defaultTimeout, "Maximum time allowed for a puppet run")
+	puppetVerbosityFlag := flag.String("puppet-verbosity", defaultVerbosity, "Puppet agent log level for the run: notice, verbose, or debug (default notice; overrides config when set)")
+	var certificateIssuerFlag issuerList
+	flag.Var(&certificateIssuerFlag, "certificate-issuer", "Host cert issuer DN must match (repeatable); same form as log \"Host certificate issuer: ...\". Overrides config when set")
 	showVersion := flag.Bool("version", false, "Print version and exit")
+	manageServiceFlag := flag.Bool("manage-service", false, "If true, ensure the Puppet Windows service \"puppet\" is disabled and stopped (no effect on non-Windows; overrides config when set)")
+	certRenewWithinFlag := flag.Duration("certificate-renew-within", 0, "If set with -certificate-renew-command, run that command when the host cert is missing, expired, or expires within this window (e.g. 720h); 0 disables")
+	certRenewCommandFlag := flag.String("certificate-renew-command", "", "Path to a program or script to obtain a new host certificate; used with -certificate-renew-within (both required to enable)")
 	flag.Parse()
 
 	if *showVersion {
@@ -38,6 +60,11 @@ func main() {
 
 	maxDisabled := defaultMaxDisabled
 	timeout := defaultTimeout
+	puppetVerbosity := defaultVerbosity
+	var certificateIssuer []string
+	manageService := false
+	certRenewWithin := time.Duration(0)
+	certRenewCommand := ""
 	if strings.TrimSpace(*configPath) != "" {
 		opts, err := configfile.Load(*configPath)
 		if err != nil {
@@ -49,6 +76,15 @@ func main() {
 		if opts.Timeout != nil {
 			timeout = *opts.Timeout
 		}
+		certificateIssuer = opts.CertificateIssuer
+		if opts.PuppetVerbosity != "" {
+			puppetVerbosity = opts.PuppetVerbosity
+		}
+		manageService = opts.ManageService
+		if opts.CertificateRenewWithin != nil {
+			certRenewWithin = *opts.CertificateRenewWithin
+		}
+		certRenewCommand = opts.CertificateRenewCommand
 	}
 	flag.CommandLine.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -56,13 +92,39 @@ func main() {
 			maxDisabled = *maxDisabledFlag
 		case "timeout":
 			timeout = *timeoutFlag
+		case "certificate-issuer":
+			certificateIssuer = append([]string(nil), certificateIssuerFlag...)
+		case "puppet-verbosity":
+			v, err := configfile.ParsePuppetVerbosity(*puppetVerbosityFlag)
+			if err != nil {
+				log.Fatalf("-puppet-verbosity: %v", err)
+			}
+			if v == "" {
+				log.Fatalf("-puppet-verbosity: must be notice, verbose, or debug")
+			}
+			puppetVerbosity = v
+		case "manage-service":
+			manageService = *manageServiceFlag
+		case "certificate-renew-within":
+			certRenewWithin = *certRenewWithinFlag
+		case "certificate-renew-command":
+			certRenewCommand = strings.TrimSpace(*certRenewCommandFlag)
 		}
 	})
 
+	if (certRenewWithin > 0 && certRenewCommand == "") || (certRenewWithin <= 0 && certRenewCommand != "") {
+		log.Fatal("certificate renewal: set both -certificate-renew-within (non-zero) and -certificate-renew-command, or neither")
+	}
+
 	// 2. Initialize the Nanny logic from internal/agent
 	nanny := &agent.Nanny{
-		MaxDisabled: maxDisabled,
-		Timeout:     timeout,
+		MaxDisabled:               maxDisabled,
+		Timeout:                   timeout,
+		CertificateIssuer:         certificateIssuer,
+		PuppetVerbosity:           puppetVerbosity,
+		ManageService:             manageService,
+		CertificateRenewWithin:    certRenewWithin,
+		CertificateRenewCommand:   certRenewCommand,
 	}
 
 	// On Windows: agent stdout → Information, stderr → Error; completion summaries use Warning for partial failures (4/6).
@@ -89,6 +151,8 @@ func main() {
 		flush(eventWarn)
 		flush(eventErr)
 	}()
+
+	log.Printf("Nanny starting (Version: %s)", version)
 
 	// Set the puppet state directory
 	if err := nanny.ResolveStatePathFromPuppet(context.Background()); err != nil {
@@ -118,15 +182,30 @@ func main() {
 	if err := nanny.ResolveLocalCACertFromPuppet(context.Background()); err != nil {
 		log.Printf("Could not get localcacert path from puppet: %v", err)
 	}
+	if err := nanny.EnsurePuppetServiceDisabled(); err != nil {
+		log.Printf("Puppet service management failed: %v", err)
+		os.Exit(1)
+	}
 	rep, err := nanny.CheckHostCertificate()
 	if err != nil {
 		log.Printf("Host certificate check failed: %v", err)
 		os.Exit(1)
 	}
+
 	log.Printf("Host certificate issuer: %s", rep.Issuer)
 	log.Printf("Host certificate expires in %s (notAfter %s)", rep.ExpiresIn.Round(time.Second), rep.NotAfter.UTC().Format(time.RFC3339))
 
-	log.Printf("Nanny starting (Version: %s)", version)
+	if certRenewWithin > 0 {
+		ran, err := nanny.RenewCertificateIfNeeded(context.Background())
+		if err != nil {
+			log.Printf("Certificate renewal failed: %v", err)
+			os.Exit(1)
+		}
+		if ran {
+			log.Printf("Ran certificate renew command: %s", certRenewCommand)
+		}
+	}
+
 	log.Printf("Puppet environment: %s", nanny.Environment)
 
 	// 3. Pre-flight Check: Is Puppet manually disabled?
@@ -154,7 +233,12 @@ func main() {
 			}
 			log.Printf("Puppet run killed (PID: %d).", pid)
 		} else {
-			log.Printf("Active Puppet run detected via PID lock (PID: %d). Skipping run.", pid)
+			if started, err := nanny.CatalogLockProcessStartTime(pid); err == nil {
+				log.Printf("Active Puppet run detected via PID lock (PID: %d, started %s, running for %s). Skipping run.",
+					pid, started.UTC().Format(time.RFC3339), time.Since(started).Round(time.Second))
+			} else {
+				log.Printf("Active Puppet run detected via PID lock (PID: %d). Skipping run.", pid)
+			}
 			os.Exit(0)
 		}
 	}

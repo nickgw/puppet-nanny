@@ -30,12 +30,23 @@ type Nanny struct {
 	Stderr io.Writer
 	// Lock paths from "puppet config print"; if set, used instead of StateDir + default names.
 	catalogRunLockfile string
-	disabledLockfile  string
-	ConfigFile string
-	Environment string
-	HostCertificate string
+	disabledLockfile   string
+	ConfigFile         string
+	Environment        string
+	HostCertificate    string
 	// LocalCACert is the path from "puppet config print localcacert" (CA bundle for chain verification).
 	LocalCACert string
+	// CertificateIssuer, if non-empty, restricts the host cert to issuers whose DN string matches one entry (see ValidateHostCertificateIssuer).
+	CertificateIssuer []string
+	// PuppetVerbosity is notice, verbose, or debug (maps to puppet agent flags). Empty defaults to verbose in Execute.
+	PuppetVerbosity string
+	// ManageService, when true, ensures the Puppet agent service is disabled and stopped (Windows: service name "puppet").
+	ManageService bool
+	// CertificateRenewWithin, when > 0 with CertificateRenewCommand set, runs that command when the host cert is missing,
+	// expired, or expires within this duration (measured from time.Now() to NotAfter).
+	CertificateRenewWithin time.Duration
+	// CertificateRenewCommand is a path to an executable or script that obtains a new host certificate.
+	CertificateRenewCommand string
 }
 
 // DefaultPuppetPath returns the default puppet binary path for the current OS/arch.
@@ -60,7 +71,7 @@ func (n *Nanny) LogDestination() string {
 }
 
 // ResolveStatePathFromPuppet runs "puppet config print" to discover the state directory.
-func (n *Nanny) ResolveStatePathFromPuppet(ctx context.Context) (error) {
+func (n *Nanny) ResolveStatePathFromPuppet(ctx context.Context) error {
 	puppetPath := n.PuppetPath
 	if puppetPath == "" {
 		puppetPath = DefaultPuppetPath()
@@ -73,7 +84,7 @@ func (n *Nanny) ResolveStatePathFromPuppet(ctx context.Context) (error) {
 	return nil
 }
 
-func (n *Nanny) ResolveDisabledPathFromPuppet(ctx context.Context) (error) {
+func (n *Nanny) ResolveDisabledPathFromPuppet(ctx context.Context) error {
 	puppetPath := n.PuppetPath
 	if puppetPath == "" {
 		puppetPath = DefaultPuppetPath()
@@ -104,11 +115,16 @@ func (n *Nanny) ResolveHostCertificateFromPuppet(ctx context.Context) error {
 	if puppetPath == "" {
 		puppetPath = DefaultPuppetPath()
 	}
-	hostcertificate, err := n.puppetConfigPrint(ctx, puppetPath, "hostcertificate")
+	hostcertificate, err := n.puppetConfigPrint(ctx, puppetPath, "hostcert")
 	if err != nil {
-		return fmt.Errorf("puppet config print hostcertificate: %w", err)
+		return fmt.Errorf("puppet config print hostcert: %w", err)
 	}
-	n.HostCertificate = filepath.Clean(strings.TrimSpace(hostcertificate))
+	s := strings.TrimSpace(hostcertificate)
+	if s == "" {
+		n.HostCertificate = ""
+	} else {
+		n.HostCertificate = filepath.Clean(s)
+	}
 	return nil
 }
 
@@ -121,7 +137,12 @@ func (n *Nanny) ResolveLocalCACertFromPuppet(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("puppet config print localcacert: %w", err)
 	}
-	n.LocalCACert = filepath.Clean(strings.TrimSpace(localcacert))
+	s := strings.TrimSpace(localcacert)
+	if s == "" {
+		n.LocalCACert = ""
+	} else {
+		n.LocalCACert = filepath.Clean(s)
+	}
 	return nil
 }
 
@@ -135,11 +156,11 @@ type HostCertificateReport struct {
 // CheckHostCertificate ensures the agent certificate exists, is within its validity window,
 // and chains to the CA in LocalCACert (Puppet's localcacert), validating the issuing CA.
 func (n *Nanny) CheckHostCertificate() (*HostCertificateReport, error) {
-	if n.HostCertificate == "" {
-		return nil, fmt.Errorf("host certificate path is empty")
+	if n.HostCertificate == "" || n.HostCertificate == "." || n.HostCertificate == ".." {
+		return nil, fmt.Errorf("host certificate path is empty or invalid (puppet config print hostcert returned no usable path; is the agent enrolled?)")
 	}
-	if n.LocalCACert == "" {
-		return nil, fmt.Errorf("local CA certificate path is empty")
+	if n.LocalCACert == "" || n.LocalCACert == "." || n.LocalCACert == ".." {
+		return nil, fmt.Errorf("local CA certificate path is empty or invalid (puppet config print localcacert returned no usable path)")
 	}
 	certPEM, err := os.ReadFile(n.HostCertificate)
 	if err != nil {
@@ -171,11 +192,112 @@ func (n *Nanny) CheckHostCertificate() (*HostCertificateReport, error) {
 	}); err != nil {
 		return nil, fmt.Errorf("host certificate %q does not verify against %q (issuer %q): %w", n.HostCertificate, n.LocalCACert, issuer, err)
 	}
+	if err := ValidateHostCertificateIssuer(cert, n.CertificateIssuer); err != nil {
+		return nil, err
+	}
 	return &HostCertificateReport{
 		Issuer:    issuer,
 		ExpiresIn: cert.NotAfter.Sub(now),
 		NotAfter:  cert.NotAfter,
 	}, nil
+}
+
+// RenewCertificateIfNeeded runs CertificateRenewCommand when the host cert path is unusable, the cert is expired,
+// or remaining lifetime is <= CertificateRenewWithin. No-op when CertificateRenewWithin <= 0 or CertificateRenewCommand is empty.
+// The returned bool is true when the command was executed (successfully).
+func (n *Nanny) RenewCertificateIfNeeded(ctx context.Context) (ran bool, err error) {
+	if n.CertificateRenewWithin <= 0 || strings.TrimSpace(n.CertificateRenewCommand) == "" {
+		return false, nil
+	}
+	needed, err := n.hostCertRenewalNeeded()
+	if err != nil {
+		return false, err
+	}
+	if !needed {
+		return false, nil
+	}
+	childCtx, cancel := context.WithTimeout(ctx, n.Timeout)
+	defer cancel()
+	cmd := commandForExecutable(childCtx, strings.TrimSpace(n.CertificateRenewCommand))
+	stdout, stderr := n.Stdout, n.Stderr
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	if stderr == nil {
+		stderr = os.Stderr
+	}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		if childCtx.Err() == context.DeadlineExceeded {
+			return false, fmt.Errorf("certificate renew command timed out after %v", n.Timeout)
+		}
+		return false, fmt.Errorf("certificate renew command: %w", err)
+	}
+	return true, nil
+}
+
+func (n *Nanny) hostCertRenewalNeeded() (bool, error) {
+	if n.HostCertificate == "" || n.HostCertificate == "." || n.HostCertificate == ".." {
+		return true, nil
+	}
+	certPEM, err := os.ReadFile(n.HostCertificate)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("read host certificate for renewal check: %w", err)
+	}
+	cert, err := parseFirstPEMCertificate(certPEM)
+	if err != nil {
+		return false, fmt.Errorf("parse host certificate for renewal check: %w", err)
+	}
+	now := time.Now()
+	if now.After(cert.NotAfter) {
+		return true, nil
+	}
+	return cert.NotAfter.Sub(now) <= n.CertificateRenewWithin, nil
+}
+
+// commandForExecutable builds exec.Cmd for an external program. On Windows, .ps1 runs via powershell.exe -File;
+// .bat/.cmd run via ComSpec /c.
+func commandForExecutable(ctx context.Context, path string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".ps1":
+			ps := `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+			if sr := os.Getenv("SystemRoot"); sr != "" {
+				ps = filepath.Join(sr, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+			}
+			return exec.CommandContext(ctx, ps, "-NoProfile", "-WindowStyle", "Hidden", "-File", path)
+		case ".bat", ".cmd":
+			comspec := os.Getenv("ComSpec")
+			if comspec == "" {
+				if sr := os.Getenv("SystemRoot"); sr != "" {
+					comspec = filepath.Join(sr, "System32", "cmd.exe")
+				} else {
+					comspec = `C:\Windows\System32\cmd.exe`
+				}
+			}
+			return exec.CommandContext(ctx, comspec, "/c", path)
+		}
+	}
+	return exec.CommandContext(ctx, path)
+}
+
+// ValidateHostCertificateIssuer returns nil if allowed is empty or if cert.Issuer matches one entry after trimming.
+// Matching uses crypto/x509/pkix.Name.String() form (same as logged "Host certificate issuer: ...").
+func ValidateHostCertificateIssuer(cert *x509.Certificate, allowed []string) error {
+	if len(allowed) == 0 {
+		return nil
+	}
+	got := strings.TrimSpace(cert.Issuer.String())
+	for _, a := range allowed {
+		if got == strings.TrimSpace(a) {
+			return nil
+		}
+	}
+	return fmt.Errorf("host certificate issuer %q is not in the allowed list %q", got, allowed)
 }
 
 func parseFirstPEMCertificate(pemData []byte) (*x509.Certificate, error) {
@@ -325,19 +447,23 @@ func (n *Nanny) IsRunning() (int, bool) {
 	if err != nil {
 		return 0, false
 	}
-	// On Unix, Signal(0) reliably checks process existence.
-	// On Windows, os.Kill as a signal value is used (no-op for existence check).
-	var sig os.Signal
+	defer process.Release()
+
+	// Windows: FindProcess opens the target pid and fails if it cannot (see os.FindProcess docs).
+	// Do not call Signal(os.Kill) here — on Windows that invokes TerminateProcess and kills the pid,
+	// which can tear down an unrelated process (e.g. shell) if the lock is wrong or the pid was reused.
 	if runtime.GOOS == "windows" {
-		sig = os.Kill
-	} else {
-		sig = syscall.Signal(0)
-	}
-	err = process.Signal(sig)
-	if err == nil {
 		return pid, true
 	}
-	return 0, false
+	if err := process.Signal(syscall.Signal(0)); err != nil {
+		return 0, false
+	}
+	return pid, true
+}
+
+// CatalogLockProcessStartTime returns the OS-reported start time of the process holding the catalog lock PID.
+func (n *Nanny) CatalogLockProcessStartTime(pid int) (time.Time, error) {
+	return proc.StartTime(pid)
 }
 
 // IsStale reports whether the process in the catalog lock has been running longer than n.Timeout.
@@ -363,6 +489,16 @@ func (n *Nanny) Kill(pid int) error {
 	return proc.Kill()
 }
 
+func puppetVerbosityLevel(s string) string {
+	s = strings.TrimSpace(strings.ToLower(s))
+	switch s {
+	case "notice", "verbose", "debug":
+		return s
+	default:
+		return "verbose"
+	}
+}
+
 // Execute runs the puppet agent and returns the detailed exit code.
 func (n *Nanny) Execute(ctx context.Context) (int, error) {
 	// Create a sub-context for the specific execution timeout
@@ -377,12 +513,17 @@ func (n *Nanny) Execute(ctx context.Context) (int, error) {
 	}
 	args := []string{
 		"agent",
-		"--verbose",
 		"--detailed-exitcodes",
 		"--color", "false",
 		"--onetime",
 		"--no-daemonize",
 		"--no-usecacheonfailure",
+	}
+	switch puppetVerbosityLevel(n.PuppetVerbosity) {
+	case "debug":
+		args = append(args, "--debug")
+	case "verbose":
+		args = append(args, "--verbose")
 	}
 	if n.ConfigFile != "" {
 		args = append(args, "--config", n.ConfigFile)
@@ -393,7 +534,6 @@ func (n *Nanny) Execute(ctx context.Context) (int, error) {
 		"--detailed-exitcode",
 		"--no-usecacheonfailure",
 		"--color", "false",
-		"--verbose",
 	)
 	cmd := puppetCommand(childCtx, puppetPath, args...)
 
