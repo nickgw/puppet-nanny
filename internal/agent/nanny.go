@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"os"
@@ -30,6 +32,10 @@ type Nanny struct {
 	catalogRunLockfile string
 	disabledLockfile  string
 	ConfigFile string
+	Environment string
+	HostCertificate string
+	// LocalCACert is the path from "puppet config print localcacert" (CA bundle for chain verification).
+	LocalCACert string
 }
 
 // DefaultPuppetPath returns the default puppet binary path for the current OS/arch.
@@ -79,6 +85,113 @@ func (n *Nanny) ResolveDisabledPathFromPuppet(ctx context.Context) (error) {
 	n.disabledLockfile = filepath.Clean(strings.TrimSpace(disabled))
 	return nil
 }
+
+func (n *Nanny) ResolveEnvironmentFromPuppet(ctx context.Context) error {
+	puppetPath := n.PuppetPath
+	if puppetPath == "" {
+		puppetPath = DefaultPuppetPath()
+	}
+	environment, err := n.puppetConfigPrint(ctx, puppetPath, "environment")
+	if err != nil {
+		return fmt.Errorf("puppet config print environment: %w", err)
+	}
+	n.Environment = filepath.Clean(strings.TrimSpace(environment))
+	return nil
+}
+
+func (n *Nanny) ResolveHostCertificateFromPuppet(ctx context.Context) error {
+	puppetPath := n.PuppetPath
+	if puppetPath == "" {
+		puppetPath = DefaultPuppetPath()
+	}
+	hostcertificate, err := n.puppetConfigPrint(ctx, puppetPath, "hostcertificate")
+	if err != nil {
+		return fmt.Errorf("puppet config print hostcertificate: %w", err)
+	}
+	n.HostCertificate = filepath.Clean(strings.TrimSpace(hostcertificate))
+	return nil
+}
+
+func (n *Nanny) ResolveLocalCACertFromPuppet(ctx context.Context) error {
+	puppetPath := n.PuppetPath
+	if puppetPath == "" {
+		puppetPath = DefaultPuppetPath()
+	}
+	localcacert, err := n.puppetConfigPrint(ctx, puppetPath, "localcacert")
+	if err != nil {
+		return fmt.Errorf("puppet config print localcacert: %w", err)
+	}
+	n.LocalCACert = filepath.Clean(strings.TrimSpace(localcacert))
+	return nil
+}
+
+// HostCertificateReport summarizes the agent cert after a successful CheckHostCertificate.
+type HostCertificateReport struct {
+	Issuer    string
+	ExpiresIn time.Duration // remaining time until NotAfter
+	NotAfter  time.Time
+}
+
+// CheckHostCertificate ensures the agent certificate exists, is within its validity window,
+// and chains to the CA in LocalCACert (Puppet's localcacert), validating the issuing CA.
+func (n *Nanny) CheckHostCertificate() (*HostCertificateReport, error) {
+	if n.HostCertificate == "" {
+		return nil, fmt.Errorf("host certificate path is empty")
+	}
+	if n.LocalCACert == "" {
+		return nil, fmt.Errorf("local CA certificate path is empty")
+	}
+	certPEM, err := os.ReadFile(n.HostCertificate)
+	if err != nil {
+		return nil, fmt.Errorf("read host certificate %q: %w", n.HostCertificate, err)
+	}
+	cert, err := parseFirstPEMCertificate(certPEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse host certificate %q: %w", n.HostCertificate, err)
+	}
+	now := time.Now()
+	issuer := cert.Issuer.String()
+	if now.Before(cert.NotBefore) {
+		return nil, fmt.Errorf("host certificate %q not valid until %s (issuer %q)", n.HostCertificate, cert.NotBefore.UTC().Format(time.RFC3339), issuer)
+	}
+	if now.After(cert.NotAfter) {
+		return nil, fmt.Errorf("host certificate %q expired on %s (issuer %q)", n.HostCertificate, cert.NotAfter.UTC().Format(time.RFC3339), issuer)
+	}
+	caPEM, err := os.ReadFile(n.LocalCACert)
+	if err != nil {
+		return nil, fmt.Errorf("read local CA bundle %q: %w", n.LocalCACert, err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("no certificates found in local CA bundle %q", n.LocalCACert)
+	}
+	if _, err := cert.Verify(x509.VerifyOptions{
+		Roots:       roots,
+		CurrentTime: now,
+	}); err != nil {
+		return nil, fmt.Errorf("host certificate %q does not verify against %q (issuer %q): %w", n.HostCertificate, n.LocalCACert, issuer, err)
+	}
+	return &HostCertificateReport{
+		Issuer:    issuer,
+		ExpiresIn: cert.NotAfter.Sub(now),
+		NotAfter:  cert.NotAfter,
+	}, nil
+}
+
+func parseFirstPEMCertificate(pemData []byte) (*x509.Certificate, error) {
+	for {
+		var block *pem.Block
+		block, pemData = pem.Decode(pemData)
+		if block == nil {
+			return nil, fmt.Errorf("no PEM certificate block found")
+		}
+		if block.Type != "CERTIFICATE" {
+			continue
+		}
+		return x509.ParseCertificate(block.Bytes)
+	}
+}
+
 // ResolveLockPathsFromPuppet runs "puppet config print" to discover the catalog run and
 // disabled lock file paths. If successful, CatalogLock() and DisableLock() use these
 // paths; otherwise they fall back to StateDir + default filenames.

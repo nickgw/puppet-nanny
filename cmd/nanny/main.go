@@ -108,7 +108,26 @@ func main() {
 		log.Printf("Could not get puppet config file path from puppet: %v", err)
 	}
 
+	if err := nanny.ResolveEnvironmentFromPuppet(context.Background()); err != nil {
+		log.Printf("Could not get puppet environment from puppet: %v", err)
+	}
+
+	if err := nanny.ResolveHostCertificateFromPuppet(context.Background()); err != nil {
+		log.Printf("Could not get host certificate path from puppet: %v", err)
+	}
+	if err := nanny.ResolveLocalCACertFromPuppet(context.Background()); err != nil {
+		log.Printf("Could not get localcacert path from puppet: %v", err)
+	}
+	rep, err := nanny.CheckHostCertificate()
+	if err != nil {
+		log.Printf("Host certificate check failed: %v", err)
+		os.Exit(1)
+	}
+	log.Printf("Host certificate issuer: %s", rep.Issuer)
+	log.Printf("Host certificate expires in %s (notAfter %s)", rep.ExpiresIn.Round(time.Second), rep.NotAfter.UTC().Format(time.RFC3339))
+
 	log.Printf("Nanny starting (Version: %s)", version)
+	log.Printf("Puppet environment: %s", nanny.Environment)
 
 	// 3. Pre-flight Check: Is Puppet manually disabled?
 	disabled, reason := nanny.IsDisabled()
