@@ -27,10 +27,12 @@ type Nanny struct {
 	// Lock paths from "puppet config print"; if set, used instead of StateDir + default names.
 	catalogRunLockfile string
 	disabledLockfile  string
+	ConfigFile string
 }
 
 // DefaultPuppetPath returns the default puppet binary path for the current OS/arch.
-// Windows: C:\Program Files\Puppet Labs\Puppet\bin\puppet.bat
+// Windows: puppet.bat (Puppet Agent does not always ship puppet.exe next to it).
+// .bat is executed via comSpec /c in puppetCommand so "Program Files" paths work.
 // Linux amd64: /opt/puppetlabs/puppet/bin/puppet
 func DefaultPuppetPath() string {
 	if runtime.GOOS == "windows" {
@@ -40,6 +42,13 @@ func DefaultPuppetPath() string {
 		return "/opt/puppetlabs/puppet/bin/puppet"
 	}
 	return "puppet" // fallback to PATH for other platforms
+}
+
+func (n *Nanny) LogDestination() string {
+	if runtime.GOOS == "windows" {
+		return "console"
+	}
+	return "syslog"
 }
 
 // ResolveStatePathFromPuppet runs "puppet config print" to discover the state directory.
@@ -84,13 +93,64 @@ func (n *Nanny) ResolveCatalogLockPathFromPuppet(ctx context.Context) error {
 	return nil
 }
 
+func (n *Nanny) ResolveConfigFileFromPuppet(ctx context.Context) error {
+	puppetPath := n.PuppetPath
+	if puppetPath == "" {
+		puppetPath = DefaultPuppetPath()
+	}
+
+	config, err := n.puppetConfigPrint(ctx, puppetPath, "config")
+	if err != nil {
+		return fmt.Errorf("puppet config print config: %w", err)
+	}
+	n.ConfigFile = filepath.Clean(strings.TrimSpace(config))
+	return nil
+}
+
 func (n *Nanny) puppetConfigPrint(ctx context.Context, puppetPath, key string) (string, error) {
-	cmd := exec.CommandContext(ctx, puppetPath, "config", "print", key)
+	cmd := puppetCommand(ctx, puppetPath, "config", "print", key)
 	out, err := cmd.Output()
 	if err != nil {
 		return "", err
 	}
-	return strings.TrimSpace(string(out)), nil
+	return trimPuppetConfigOutput(string(out)), nil
+}
+
+// trimPuppetConfigOutput trims space and a single pair of surrounding quotes from
+// "puppet config print" lines (some versions emit quoted paths on Windows).
+func trimPuppetConfigOutput(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 {
+		if s[0] == '"' && s[len(s)-1] == '"' {
+			return s[1 : len(s)-1]
+		}
+		if s[0] == '\'' && s[len(s)-1] == '\'' {
+			return s[1 : len(s)-1]
+		}
+	}
+	return s
+}
+
+// puppetCommand builds exec.Cmd for puppet. On Windows, .bat/.cmd must be run as
+// comSpec /c <path> <args> so paths with spaces are quoted by the runtime instead of
+// being split into 'C:\Program' and 'Files\...'.
+func puppetCommand(ctx context.Context, puppetPath string, args ...string) *exec.Cmd {
+	if runtime.GOOS == "windows" {
+		switch strings.ToLower(filepath.Ext(puppetPath)) {
+		case ".bat", ".cmd":
+			comspec := os.Getenv("ComSpec")
+			if comspec == "" {
+				if sr := os.Getenv("SystemRoot"); sr != "" {
+					comspec = filepath.Join(sr, "System32", "cmd.exe")
+				} else {
+					comspec = `C:\Windows\System32\cmd.exe`
+				}
+			}
+			cmdLine := append([]string{"/c", puppetPath}, args...)
+			return exec.CommandContext(ctx, comspec, cmdLine...)
+		}
+	}
+	return exec.CommandContext(ctx, puppetPath, args...)
 }
 
 // CatalogLock returns the path to the puppet agent run lock.
@@ -200,7 +260,27 @@ func (n *Nanny) Execute(ctx context.Context) (int, error) {
 	if puppetPath == "" {
 		puppetPath = DefaultPuppetPath()
 	}
-	cmd := exec.CommandContext(childCtx, puppetPath, "agent", "-tv", "--detailed-exitcodes")
+	args := []string{
+		"agent",
+		"--verbose",
+		"--detailed-exitcodes",
+		"--color", "false",
+		"--onetime",
+		"--no-daemonize",
+		"--no-usecacheonfailure",
+	}
+	if n.ConfigFile != "" {
+		args = append(args, "--config", n.ConfigFile)
+	}
+	args = append(args,
+		"--waitforcert", "30",
+		"--logdest", n.LogDestination(),
+		"--detailed-exitcode",
+		"--no-usecacheonfailure",
+		"--color", "false",
+		"--verbose",
+	)
+	cmd := puppetCommand(childCtx, puppetPath, args...)
 
 	stdout, stderr := n.Stdout, n.Stderr
 	if stdout == nil {
@@ -222,7 +302,7 @@ func (n *Nanny) Execute(ctx context.Context) (int, error) {
 	// Handle Process Exit
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok {
-			// This returns the Puppet-specific exit codes (0, 2, 4, 6)
+			// With --detailed-exitcodes: 1 (failure), 2 (changed), 4 (resource failures), 6 (both).
 			return exitErr.ExitCode(), nil
 		}
 		return -1, fmt.Errorf("command execution failed: %w", err)

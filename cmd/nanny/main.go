@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"os"
@@ -35,24 +36,30 @@ func main() {
 		Timeout:     *timeout,
 	}
 
-	// On Windows, send stdout and log output to the Windows Event Log
-	var eventWriter io.Writer
+	// On Windows: agent stdout → Information, stderr → Error; completion summaries use Warning for partial failures (4/6).
+	var eventInfo, eventWarn, eventErr io.Writer
 	if runtime.GOOS == "windows" {
-		if w, err := winlog.NewWriter(); err == nil {
-			eventWriter = w
-			log.SetOutput(w)
-			nanny.Stdout = w
-			nanny.Stderr = w
-		}
+		info, warn, errOut, _ := winlog.NewWriters()
+		eventInfo, eventWarn, eventErr = info, warn, errOut
+		log.SetOutput(info)
+		nanny.Stdout = info
+		nanny.Stderr = errOut
+	} else {
+		eventInfo, eventWarn, eventErr = os.Stdout, os.Stderr, os.Stderr
 	}
-	flushEventLog := func() {
-		if eventWriter != nil {
-			if f, ok := eventWriter.(interface{ Flush() }); ok {
+	defer func() {
+		flush := func(w io.Writer) {
+			if w == nil {
+				return
+			}
+			if f, ok := w.(interface{ Flush() }); ok {
 				f.Flush()
 			}
 		}
-	}
-	defer flushEventLog()
+		flush(eventInfo)
+		flush(eventWarn)
+		flush(eventErr)
+	}()
 
 	// Set the puppet state directory
 	if err := nanny.ResolveStatePathFromPuppet(context.Background()); err != nil {
@@ -66,6 +73,10 @@ func main() {
 
 	if err := nanny.ResolveDisabledPathFromPuppet(context.Background()); err != nil {
 		log.Printf("Could not get agent disabled lock path from puppet: %v", err)
+	}
+
+	if err := nanny.ResolveConfigFileFromPuppet(context.Background()); err != nil {
+		log.Printf("Could not get puppet config file path from puppet: %v", err)
 	}
 
 	log.Printf("Nanny starting (Version: %s)", version)
@@ -109,16 +120,26 @@ func main() {
 		log.Fatalf("Nanny encountered a fatal error: %v", err)
 	}
 
-	// 6. Final Reporting
-	log.Printf("Puppet run completed with Exit Code: %d", exitCode)
-
-	// Map Puppet's detailed exit codes for systemd status
-	// 0: no changes, 2: success with changes
-	if exitCode == 0 || exitCode == 2 {
+	// 6. Final reporting: map each --detailed-exitcodes value to a clear message and Event Log severity (Windows).
+	logPuppetOutcome(eventInfo, eventWarn, eventErr, exitCode)
+	if agent.ServiceShouldSucceed(exitCode) {
 		os.Exit(0)
 	}
-
-	// If codes are 4 (failure) or 6 (partial failure),
-	// we exit with 1 so systemd sees the unit as 'failed'
 	os.Exit(1)
+}
+
+// logPuppetOutcome writes one summary line to the writer matching Puppet's exit semantics.
+func logPuppetOutcome(info, warn, errW io.Writer, exitCode int) {
+	summary := agent.PuppetExitSummary(exitCode)
+	msg := fmt.Sprintf("Puppet run completed: %s (agent exit code %d)", summary, exitCode)
+	var w io.Writer
+	switch exitCode {
+	case agent.ExitNoChanges, agent.ExitChanged:
+		w = info
+	case agent.ExitResourceFailures, agent.ExitChangedAndFailed:
+		w = warn
+	default:
+		w = errW
+	}
+	log.New(w, "", log.LstdFlags).Println(msg)
 }

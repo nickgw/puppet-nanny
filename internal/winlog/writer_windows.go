@@ -5,6 +5,7 @@ package winlog
 import (
 	"io"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -25,25 +26,60 @@ const (
 	applicationEventLogKey = `SYSTEM\CurrentControlSet\Services\EventLog\Application`
 )
 
-// Writer implements io.Writer and sends each line to the Windows Event Log (Information).
+// SGR color/style sequences (e.g. \x1b[1;31m) — Event Log is plain text.
+var ansiSGR = regexp.MustCompile("\x1b\\[[0-9;:]*m")
+
+func stripANSI(s string) string {
+	return ansiSGR.ReplaceAllString(s, "")
+}
+
+// sink holds the opened event log handle; Writers sharing a sink serialize ReportEvent.
+type sink struct {
+	el *eventlog.Log
+	mu sync.Mutex
+}
+
+// Writer implements io.Writer and sends each line to the Windows Event Log at the
+// configured severity (Information or Error).
 type Writer struct {
-	el  *eventlog.Log
+	s   *sink
+	typ uint16
 	buf []byte
 	mu  sync.Mutex
 }
 
-// NewWriter returns an io.Writer that writes to the Windows Event Log.
-// Each line is logged as a separate Information event. If the event source
+// NewWriter returns an io.Writer that writes Information events. If the event source
 // cannot be opened, returns os.Stdout and nil so output still appears.
 func NewWriter() (io.Writer, error) {
-	// Register or refresh source to use netmsg.dll (same pattern as nginx/httpd).
-	// Requires admin when the key is missing or needs correction; ignored otherwise.
-	_ = ensureNetMsgSource(eventSourceName)
-	el, err := eventlog.Open(eventSourceName)
+	s, err := openSink()
 	if err != nil {
 		return os.Stdout, nil
 	}
-	return &Writer{el: el}, nil
+	return &Writer{s: s, typ: windows.EVENTLOG_INFORMATION_TYPE}, nil
+}
+
+// NewWriters returns three io.Writers for Application log severity: Information, Warning,
+// and Error. Puppet agent stdout/stderr should use the first and third; nanny summaries
+// for partial catalog failures (exit 4 / 6) should use the Warning writer so Event Viewer
+// can filter on level. If the event source cannot be opened, returns os.Stdout and
+// os.Stderr (warning and error both stderr) with a nil error so output still appears.
+func NewWriters() (info, warning, errOut io.Writer, _ error) {
+	s, err := openSink()
+	if err != nil {
+		return os.Stdout, os.Stderr, os.Stderr, nil
+	}
+	return &Writer{s: s, typ: windows.EVENTLOG_INFORMATION_TYPE},
+		&Writer{s: s, typ: windows.EVENTLOG_WARNING_TYPE},
+		&Writer{s: s, typ: windows.EVENTLOG_ERROR_TYPE}, nil
+}
+
+func openSink() (*sink, error) {
+	_ = ensureNetMsgSource(eventSourceName)
+	el, err := eventlog.Open(eventSourceName)
+	if err != nil {
+		return nil, err
+	}
+	return &sink{el: el}, nil
 }
 
 func ensureNetMsgSource(name string) error {
@@ -64,9 +100,9 @@ func ensureNetMsgSource(name string) error {
 	return sk.SetDWordValue("TypesSupported", types)
 }
 
-// reportOEMInfo uses ReportEvent with nine strings because netmsg.dll event 3299
+// reportOEM uses ReportEvent with nine strings because netmsg.dll event 3299
 // requires that; eventlog.Log.Info always passes a single string (numStrings=1).
-func reportOEMInfo(l *eventlog.Log, msg string) error {
+func reportOEM(l *eventlog.Log, typ uint16, msg string) error {
 	pMsg, err := windows.UTF16PtrFromString(msg)
 	if err != nil {
 		return err
@@ -76,7 +112,16 @@ func reportOEMInfo(l *eventlog.Log, msg string) error {
 		return err
 	}
 	ss := []*uint16{pMsg, pEmpty, pEmpty, pEmpty, pEmpty, pEmpty, pEmpty, pEmpty, pEmpty}
-	return windows.ReportEvent(l.Handle, windows.EVENTLOG_INFORMATION_TYPE, 0, neLogOemCode, 0, 9, 0, &ss[0], nil)
+	return windows.ReportEvent(l.Handle, typ, 0, neLogOemCode, 0, 9, 0, &ss[0], nil)
+}
+
+func (w *Writer) emitLine(line string) {
+	if len(line) > maxEventLen {
+		line = line[:maxEventLen]
+	}
+	w.s.mu.Lock()
+	_ = reportOEM(w.s.el, w.typ, line)
+	w.s.mu.Unlock()
 }
 
 func (w *Writer) Write(p []byte) (n int, err error) {
@@ -91,16 +136,13 @@ func (w *Writer) Write(p []byte) (n int, err error) {
 		if i >= len(w.buf) {
 			break
 		}
-		line := strings.TrimSpace(string(w.buf[:i]))
+		line := stripANSI(strings.TrimSpace(string(w.buf[:i])))
 		w.buf = w.buf[i:]
 		if len(w.buf) > 0 && (w.buf[0] == '\n' || w.buf[0] == '\r') {
 			w.buf = w.buf[1:]
 		}
 		if line != "" {
-			if len(line) > maxEventLen {
-				line = line[:maxEventLen]
-			}
-			_ = reportOEMInfo(w.el, line)
+			w.emitLine(line)
 		}
 	}
 	return len(p), nil
@@ -111,13 +153,10 @@ func (w *Writer) Flush() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if len(w.buf) > 0 {
-		line := strings.TrimSpace(string(w.buf))
+		line := stripANSI(strings.TrimSpace(string(w.buf)))
 		w.buf = w.buf[:0]
 		if line != "" {
-			if len(line) > maxEventLen {
-				line = line[:maxEventLen]
-			}
-			_ = reportOEMInfo(w.el, line)
+			w.emitLine(line)
 		}
 	}
 }
