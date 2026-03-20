@@ -1,13 +1,14 @@
 //go:build !linux && !windows && !darwin
 
-package agent
+package proc
 
 import (
 	"fmt"
 	"time"
 )
 
-func processStartTime(pid int) (time.Time, error) {
+// StartTime returns the process start time for pid, or an error if unsupported on this platform.
+func StartTime(pid int) (time.Time, error) {
 	if pid <= 0 {
 		return time.Time{}, fmt.Errorf("invalid pid: %d", pid)
 	}

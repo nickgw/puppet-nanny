@@ -12,6 +12,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/nickgw/puppet-nanny/internal/agent/proc"
 )
 
 // Nanny handles the state checks and execution logic for Puppet runs.
@@ -229,7 +231,7 @@ func (n *Nanny) IsRunning() (int, bool) {
 // If the PID cannot be queried or start time is unavailable, it returns (false, nil) so the nanny
 // does not kill a run it cannot measure.
 func (n *Nanny) IsStale(pid int) (bool, error) {
-	startTime, err := processStartTime(pid)
+	startTime, err := proc.StartTime(pid)
 	if err != nil {
 		return false, nil
 	}
@@ -274,7 +276,7 @@ func (n *Nanny) Execute(ctx context.Context) (int, error) {
 	}
 	args = append(args,
 		"--waitforcert", "30",
-		"--logdest", n.LogDestination(),
+		"--logdest", n.LogDestination(), // is syslog,console viable to handle both windows and linux?
 		"--detailed-exitcode",
 		"--no-usecacheonfailure",
 		"--color", "false",
