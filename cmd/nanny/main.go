@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nickgw/puppet-nanny/internal/agent"
+	"github.com/nickgw/puppet-nanny/internal/configfile"
 	"github.com/nickgw/puppet-nanny/internal/winlog"
 )
 
@@ -19,9 +20,14 @@ import (
 var version = "development"
 
 func main() {
-	// 1. Configuration via flags
-	maxDisabled := flag.Duration("max-disabled", 4*time.Hour, "How long puppet can be disabled before warning/override")
-	timeout := flag.Duration("timeout", 20*time.Minute, "Maximum time allowed for a puppet run")
+	const (
+		defaultMaxDisabled = 4 * time.Hour
+		defaultTimeout     = 20 * time.Minute
+	)
+
+	configPath := flag.String("config", "", "Path to JSON or YAML config (keys: max_disabled, timeout; Go duration strings like 4h, 20m)")
+	maxDisabledFlag := flag.Duration("max-disabled", defaultMaxDisabled, "How long puppet can be disabled before warning/override")
+	timeoutFlag := flag.Duration("timeout", defaultTimeout, "Maximum time allowed for a puppet run")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
 
@@ -30,10 +36,33 @@ func main() {
 		os.Exit(0)
 	}
 
+	maxDisabled := defaultMaxDisabled
+	timeout := defaultTimeout
+	if strings.TrimSpace(*configPath) != "" {
+		opts, err := configfile.Load(*configPath)
+		if err != nil {
+			log.Fatalf("Config file: %v", err)
+		}
+		if opts.MaxDisabled != nil {
+			maxDisabled = *opts.MaxDisabled
+		}
+		if opts.Timeout != nil {
+			timeout = *opts.Timeout
+		}
+	}
+	flag.CommandLine.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "max-disabled":
+			maxDisabled = *maxDisabledFlag
+		case "timeout":
+			timeout = *timeoutFlag
+		}
+	})
+
 	// 2. Initialize the Nanny logic from internal/agent
 	nanny := &agent.Nanny{
-		MaxDisabled: *maxDisabled,
-		Timeout:     *timeout,
+		MaxDisabled: maxDisabled,
+		Timeout:     timeout,
 	}
 
 	// On Windows: agent stdout → Information, stderr → Error; completion summaries use Warning for partial failures (4/6).
