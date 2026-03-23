@@ -1,12 +1,11 @@
 # puppet-nanny
 
-A small Go wrapper around **one-shot** [`puppet agent`](https://www.puppet.com/docs/puppet/latest/man/agent.html) runs. It is meant to be driven by a scheduler (Windows Task Scheduler, cron, systemd timer) instead of the Puppet agent service: it checks host TLS state, respects disable locks, avoids overlapping runs, and maps Puppet’s `--detailed-exitcodes` into a process exit code suitable for automation.
+puppet-nanny is a small Go wrapper around **one-shot** [`puppet agent`](https://www.puppet.com/docs/puppet/latest/man/agent.html) runs. It is meant to be driven by a scheduler (Windows Task Scheduler, cron, systemd timer) instead of the Puppet agent service.
 
 ## Why use it
 
 - **Single run**: Invokes `puppet agent --onetime --no-daemonize` with `--detailed-exitcodes` so success vs. partial failure vs. hard failure is visible.
-- **Paths from Puppet**: Uses `puppet config print` for state dir, lock files, config file, environment, host cert, and CA bundle—no hard-coded layout beyond default binary locations.
-- **Host certificate**: Verifies the agent cert exists, is in its validity window, chains to `localcacert`, and optionally matches an **issuer allowlist** (same string form as in logs: `Host certificate issuer: ...`).
+- **Host certificate**: Verifies the agent cert exists, is in its validity window, chains to `localcacert`, and optionally matches an **issuer allowlist**.
 - **Optional renewal hook**: If configured, runs an external command when the cert is missing, expired, or expires within a chosen window (e.g. custom enrollment script).
 - **Concurrency**: If another run holds the catalog PID lock, the nanny skips; if that run is older than the configured timeout, it can kill the stale process and proceed.
 - **Disable lock**: If `agent_disabled` is present and newer than `max_disabled`, the nanny skips the run (exit 0). If the lock is **older** than `max_disabled`, it exits with an error so operators can remove a stale lock.

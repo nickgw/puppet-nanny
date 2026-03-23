@@ -13,6 +13,7 @@ import (
 
 	"github.com/nickgw/puppet-nanny/internal/agent"
 	"github.com/nickgw/puppet-nanny/internal/configfile"
+	"github.com/nickgw/puppet-nanny/internal/puppetoutput"
 	"github.com/nickgw/puppet-nanny/internal/winlog"
 )
 
@@ -118,26 +119,33 @@ func main() {
 
 	// 2. Initialize the Nanny logic from internal/agent
 	nanny := &agent.Nanny{
-		MaxDisabled:               maxDisabled,
-		Timeout:                   timeout,
-		CertificateIssuer:         certificateIssuer,
-		PuppetVerbosity:           puppetVerbosity,
-		ManageService:             manageService,
-		CertificateRenewWithin:    certRenewWithin,
-		CertificateRenewCommand:   certRenewCommand,
+		MaxDisabled:             maxDisabled,
+		Timeout:                 timeout,
+		CertificateIssuer:       certificateIssuer,
+		PuppetVerbosity:         puppetVerbosity,
+		ManageService:           manageService,
+		CertificateRenewWithin:  certRenewWithin,
+		CertificateRenewCommand: certRenewCommand,
 	}
 
 	// On Windows: agent stdout → Information, stderr → Error; completion summaries use Warning for partial failures (4/6).
+	// Puppet's final report is grouped (Version, Time, …) into one log/event per section on Flush.
 	var eventInfo, eventWarn, eventErr io.Writer
+	var puppetLog *puppetoutput.ReportSectionWriter
 	if runtime.GOOS == "windows" {
 		info, warn, errOut, _ := winlog.NewWriters()
 		eventInfo, eventWarn, eventErr = info, warn, errOut
 		log.SetOutput(info)
-		nanny.Stdout = info
+		puppetLog = puppetoutput.NewReportSectionWriter(info)
+		nanny.Stdout = puppetLog
 		nanny.Stderr = errOut
 	} else {
 		eventInfo, eventWarn, eventErr = os.Stdout, os.Stderr, os.Stderr
+		puppetLog = puppetoutput.NewReportSectionWriter(os.Stdout)
+		nanny.Stdout = puppetLog
+		nanny.Stderr = os.Stderr
 	}
+	defer func() { _ = puppetLog.Flush() }()
 	defer func() {
 		flush := func(w io.Writer) {
 			if w == nil {
@@ -251,6 +259,7 @@ func main() {
 		// This handles execution failures (binary not found, etc.)
 		log.Fatalf("Nanny encountered a fatal error: %v", err)
 	}
+	_ = puppetLog.Flush()
 
 	// 6. Final reporting: map each --detailed-exitcodes value to a clear message and Event Log severity (Windows).
 	logPuppetOutcome(eventInfo, eventWarn, eventErr, exitCode)

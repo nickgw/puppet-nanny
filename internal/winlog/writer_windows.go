@@ -119,9 +119,24 @@ func (w *Writer) emitLine(line string) {
 	if len(line) > maxEventLen {
 		line = line[:maxEventLen]
 	}
+	w.emitMessage(line)
+}
+
+func (w *Writer) emitMessage(msg string) {
 	w.s.mu.Lock()
-	_ = reportOEM(w.s.el, w.typ, line)
+	_ = reportOEM(w.s.el, w.typ, msg)
 	w.s.mu.Unlock()
+}
+
+// WriteBlock writes msg as a single event log entry, preserving embedded newlines.
+// Use for multi-line summaries so Event Viewer shows one event per logical block.
+func (w *Writer) WriteBlock(msg string) error {
+	msg = stripANSI(msg)
+	if len(msg) > maxEventLen {
+		msg = msg[:maxEventLen]
+	}
+	w.emitMessage(msg)
+	return nil
 }
 
 func (w *Writer) Write(p []byte) (n int, err error) {
